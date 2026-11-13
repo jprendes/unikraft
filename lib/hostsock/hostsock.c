@@ -83,6 +83,10 @@ enum hostsock_state {
 };
 
 struct hostsock {
+	__u64 execution;
+#if CONFIG_LIBDEVFS
+	struct hostsock_waiter *waiter;
+#endif
 	int host_fd;			/* host-side id; -1 once HS_DEAD */
 	int family, type, protocol;	/* socket() arguments */
 	enum hostsock_state state;
@@ -101,21 +105,31 @@ struct hostsock {
 static UK_LIST_HEAD(hostsock_all);
 
 #if CONFIG_LIBDEVFS
-static struct uk_thread *hostsock_waiter;
-static int hostsock_waiting;
 static __u64 hostsock_generation;
+struct hostsock_waiter {
+	struct uk_list_head list;
+	struct uk_thread *thread;
+	__u64 execution;
+	int waiting;
+	unsigned int sockets;
+};
+static UK_LIST_HEAD(hostsock_waiters);
 static void hostsock_wait_loop(void *arg);
 #endif
 
 static void hostsock_wake_waiter(void)
 {
 #if CONFIG_LIBDEVFS
+	struct hostsock_waiter *waiter;
+
 	hostsock_generation++;
-	if (hostsock_waiter && uk_thread_current() != hostsock_waiter) {
-		if (hostsock_waiting == 2)
-			hl_hcall_interrupt_thread(hostsock_waiter);
-		if (!hostsock_waiting)
-			uk_thread_wake(hostsock_waiter);
+	uk_list_for_each_entry(waiter, &hostsock_waiters, list) {
+		if (uk_thread_current() == waiter->thread)
+			continue;
+		if (waiter->waiting == 2)
+			hl_hcall_interrupt_thread(waiter->thread);
+		if (!waiter->waiting)
+			uk_thread_wake(waiter->thread);
 	}
 #endif
 }
@@ -143,20 +157,37 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 	hs = uk_calloc(uk_alloc_get_default(), 1, sizeof(*hs));
 	if (unlikely(!hs))
 		return NULL;
+	hs->execution = hl_thread_execution(uk_thread_current());
 #if CONFIG_LIBDEVFS
-	if (!hostsock_waiter) {
+	struct hostsock_waiter *waiter, *found = NULL;
+
+	uk_list_for_each_entry(waiter, &hostsock_waiters, list)
+		if (waiter->execution == hs->execution)
+			found = waiter;
+	if (!found) {
+		waiter = uk_calloc(uk_alloc_get_default(), 1, sizeof(*waiter));
+		if (!waiter) {
+			uk_free(uk_alloc_get_default(), hs);
+			return NULL;
+		}
+		waiter->execution = hs->execution;
 		/* No TLS: this kernel worker must not inherit a process fd table. */
 		struct uk_thread *thread = uk_sched_thread_create_fn1(
-			uk_sched_current(), hostsock_wait_loop, NULL,
+			uk_sched_current(), hostsock_wait_loop, waiter,
 			0, 0, true, false, "hostsock_wait", NULL, NULL);
 
 		if (!thread || PTRISERR(thread)) {
 			uk_pr_err("hostsock: cannot create readiness waiter\n");
+			uk_free(uk_alloc_get_default(), waiter);
 			uk_free(uk_alloc_get_default(), hs);
 			return NULL;
 		}
-		hostsock_waiter = thread;
+		waiter->thread = thread;
+		uk_list_add_tail(&waiter->list, &hostsock_waiters);
+		found = waiter;
 	}
+	hs->waiter = found;
+	found->sockets++;
 #endif
 	hs->host_fd = host_fd;
 	hs->family = family;
@@ -169,6 +200,11 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 
 static void hs_free(struct hostsock *hs)
 {
+#if CONFIG_LIBDEVFS
+	UK_ASSERT(hs->waiter->sockets);
+	if (!--hs->waiter->sockets)
+		uk_thread_wake(hs->waiter->thread);
+#endif
 	uk_list_del(&hs->list);
 	hostsock_wake_waiter();
 	uk_free(uk_alloc_get_default(), hs);
@@ -970,10 +1006,17 @@ hostsock_close(posix_sock *sock)
 {
 	struct hostsock *hs = hs_of(sock);
 	int fd = hs->state == HS_DEAD ? -1 : hs->host_fd;
+	struct uk_thread *thread = uk_thread_current();
+	__u64 previous = hl_thread_execution(thread);
+	__u64 execution = hs->execution;
+	int err;
 
 	/* No guest resource or list entry may outlive a cancelled close. */
 	hs_free(hs);
-	return fd < 0 ? 0 : hc_close(fd);
+	hl_thread_set_execution(thread, execution);
+	err = fd < 0 ? 0 : hc_close(fd);
+	hl_thread_set_execution(thread, previous);
+	return err;
 }
 
 static int
@@ -1244,6 +1287,8 @@ int hostsock_rescan_events(void)
 	return 0;
 #else
 	struct hostsock *hs;
+	struct uk_thread *thread = uk_thread_current();
+	__u64 previous = hl_thread_execution(thread);
 	int woke = 0;
 
 	uk_list_for_each_entry(hs, &hostsock_all, list) {
@@ -1254,12 +1299,14 @@ int hostsock_rescan_events(void)
 		 */
 		if (!hs->psock || hs->state == HS_DEAD)
 			continue;
+		hl_thread_set_execution(thread, hs->execution);
 		revents = hostsock_check_ready(hs->host_fd, POLLIN | POLLOUT);
 		if (hostsock_publish_events(hs->psock, revents,
 					    POLLIN | POLLOUT))
 			woke = 1;
 	}
 
+	hl_thread_set_execution(thread, previous);
 	hostsock_wake_waiter();
 	return woke;
 #endif
@@ -1269,7 +1316,7 @@ int hostsock_rescan_events(void)
 /* Snapshot IDs, not socket pointers: close and restore may run while parked.
  * Only the worker publishes probe results, and a mutation invalidates its scan.
  */
-static int hostsock_scan(void)
+static int hostsock_scan(__u64 execution)
 {
 	struct hostsock *hs;
 	__u64 generation = hostsock_generation;
@@ -1279,7 +1326,7 @@ static int hostsock_scan(void)
 	int rc = 0;
 
 	uk_list_for_each_entry(hs, &hostsock_all, list)
-		if (hs->psock && hs->state != HS_DEAD)
+		if (hs->execution == execution && hs->psock && hs->state != HS_DEAD)
 			count++;
 	if (!count)
 		return 0;
@@ -1288,7 +1335,7 @@ static int hostsock_scan(void)
 	if (!requests || !reply)
 		UK_CRASH("hostsock: cannot allocate readiness scan\n");
 	uk_list_for_each_entry(hs, &hostsock_all, list) {
-		if (!hs->psock || hs->state == HS_DEAD)
+		if (hs->execution != execution || !hs->psock || hs->state == HS_DEAD)
 			continue;
 		__u32 fd = hs->host_fd;
 		__u8 entry[8] = { fd, fd >> 8, fd >> 16, fd >> 24,
@@ -1321,7 +1368,7 @@ static int hostsock_scan(void)
 			int events = reply[4 + i * 2] | reply[5 + i * 2] << 8;
 
 			uk_list_for_each_entry(hs, &hostsock_all, list)
-				if (hs->host_fd == fd && hs->psock) {
+				if (hs->execution == execution && hs->host_fd == fd && hs->psock) {
 					hostsock_publish_events(hs->psock, events,
 								POLLIN | POLLOUT);
 					break;
@@ -1338,23 +1385,25 @@ static int hostsock_scan(void)
  * The socket operations remain nonblocking, including poll/select callers.
  * The completion pump rescans sockets before scheduling this thread again.
  */
-static void hostsock_wait_loop(void *arg __unused)
+static void hostsock_wait_loop(void *arg)
 {
-	for (;;) {
+	struct hostsock_waiter *waiter = arg;
+
+	while (waiter->sockets) {
 		__s32 result;
 		int rc;
 		__u64 generation;
 
-		hostsock_waiting = 1;
-		rc = hostsock_scan();
+		waiter->waiting = 1;
+		rc = hostsock_scan(waiter->execution);
 		if (rc == -EINTR)
 			continue;
 		if (rc < 0)
 			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
 		generation = hostsock_generation;
-		hostsock_waiting = 2;
+		waiter->waiting = 2;
 		rc = hl_hcall_async_int("net_wait_async", NULL, 0, &result);
-		hostsock_waiting = 0;
+		waiter->waiting = 0;
 		if (rc < 0)
 			result = rc;
 		if (result == -EINTR)
@@ -1369,6 +1418,9 @@ static void hostsock_wait_loop(void *arg __unused)
 		if (result < 0)
 			UK_CRASH("hostsock: readiness wait failed (%d)\n", result);
 	}
+	uk_list_del(&waiter->list);
+	uk_free(uk_alloc_get_default(), waiter);
+	uk_sched_thread_exit();
 }
 #endif
 
