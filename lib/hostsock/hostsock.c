@@ -1401,11 +1401,12 @@ static void hostsock_wait_loop(void *arg)
 		rc = hostsock_scan(waiter->execution);
 		if (rc == -EINTR)
 			continue;
-		if (rc < 0)
+		if (rc < 0 && rc != -ECANCELED)
 			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
 		generation = hostsock_generation;
 		waiter->waiting = 2;
-		rc = hl_hcall_async_int("net_wait_async", NULL, 0, &result);
+		if (rc != -ECANCELED)
+			rc = hl_hcall_async_int("net_wait_async", NULL, 0, &result);
 		waiter->waiting = 0;
 		if (rc < 0)
 			result = rc;

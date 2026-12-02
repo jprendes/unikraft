@@ -348,7 +348,8 @@ hyperlight_dispatch_inner(void)
 		if (hyperlight_step_checkpoint(&call))
 			hyperlight_dispatch_push_refused_result();
 		else
-			hyperlight_dispatch_push_void_result();
+			hyperlight_dispatch_push_result(HL_VOID_RESULT,
+						       sizeof(HL_VOID_RESULT), 0);
 #else
 		hyperlight_dispatch_push_refused_result();
 #endif

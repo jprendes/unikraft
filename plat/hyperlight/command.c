@@ -27,6 +27,12 @@ static struct hl_command *pending;
 static struct hl_command *launching;
 static __u64 kill_id;
 
+int hl_command_loading(void)
+{
+	return launching && !launching->ready &&
+	       hl_thread_execution(uk_thread_current()) == launching->id;
+}
+
 static void command_free(struct hl_command *command)
 {
 	uk_free(uk_alloc_get_default(), command->argv);

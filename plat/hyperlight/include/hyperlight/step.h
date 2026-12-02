@@ -207,6 +207,7 @@ int hl_command_service_init(void);
 void hl_command_service_shutdown(void);
 int hl_command_service_ready(void);
 int hl_command_submit(const char *data, __sz len, int kill);
+int hl_command_loading(void);
 void hl_command_complete(int status);
 int hl_execution_begin(__u64 id);
 void hl_execution_started(int pid, int error);

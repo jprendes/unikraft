@@ -223,9 +223,10 @@ struct hl_execution_event {
 	__u32 flags;
 };
 
-static void hl_command_yield(struct hl_param *params)
+#define HL_EXEC_EVENT_COUNT 64
+
+static unsigned int hl_command_events(struct hl_execution_event *records)
 {
-	struct hl_execution_event records[64];
 	struct hl_execution **link = &hl_executions, *execution;
 	unsigned int count = 0;
 	__s32 status;
@@ -234,11 +235,11 @@ static void hl_command_yield(struct hl_param *params)
 		if (!execution->threads)
 			execution->events |= HL_EXEC_DONE;
 		if (execution->events) {
-			if (count == ARRAY_SIZE(records)) {
+			if (count == HL_EXEC_EVENT_COUNT) {
 				struct hl_param p = {
 					.type = HL_PV_HLVECBYTES,
 					.vec = { .ptr = (const __u8 *)records,
-						 .len = sizeof(records) }
+						 .len = count * sizeof(*records) }
 				};
 
 				if (hl_hcall_int("ExecutionEvents", &p, 1,
@@ -261,6 +262,15 @@ static void hl_command_yield(struct hl_param *params)
 			link = &execution->next;
 		}
 	}
+	return count;
+}
+
+static void hl_command_yield(struct hl_param *params)
+{
+	struct hl_execution_event records[HL_EXEC_EVENT_COUNT];
+	unsigned int count = hl_command_events(records);
+	__s32 status;
+
 	params[4] = (struct hl_param) {
 		.type = HL_PV_HLVECBYTES,
 		.vec = { .ptr = (const __u8 *)records,
@@ -866,11 +876,21 @@ static __u64 hl_batch_cap, hl_batch_len = 12;
 static __u64 hl_batch_cancellations[HL_ASYNC_BATCH_COUNT];
 static unsigned int hl_cancel_count;
 static unsigned int hl_batch_count;
+static __u64 hl_batch_execution;
+
+static void hl_async_select_execution(void)
+{
+	__u64 execution = hl_thread_execution(uk_thread_current());
+
+	if (hl_batch_execution != execution &&
+	    (hl_batch_count || hl_cancel_count))
+		hl_async_flush();
+	hl_batch_execution = execution;
+}
 
 static void hl_async_unqueue(struct hl_async_wait *wait)
 {
 	__u64 pos = 12;
-	unsigned int i;
 	unsigned int i;
 
 	for (i = 0; i < hl_batch_count; i++) {
@@ -910,6 +930,7 @@ static void hl_async_cancel(__u64 id)
 
 	if (!id)
 		return;
+	hl_async_select_execution();
 	for (i = 0; i < hl_cancel_count; i++)
 		if (hl_batch_cancellations[i] == id)
 			return;
@@ -930,6 +951,10 @@ static void hl_async_cancel_execution(__u64 id)
 		next = wait->next;
 		if (wait->execution != id || wait->done)
 			continue;
+		if (wait->must_submit && wait->queued_len)
+			hl_async_flush();
+		if (wait->queued_len)
+			hl_async_unqueue(wait);
 		hl_async_cancel(wait->id);
 		wait->error = ECANCELED;
 		hl_async_finish(wait, NULL, 0);
@@ -1063,7 +1088,9 @@ static int hl_async_can_yield(void)
 {
 	/* Report header and guest-assigned IDs share the return payload. */
 	return hyperlight_dispatch_active() &&
-		32 + hl_batch_count * 8 + hl_batch_len + hl_cancel_count * 8 +
+		44 + (hyperlight_execution_enabled ?
+		      HL_EXEC_EVENT_COUNT * sizeof(struct hl_execution_event) : 0) +
+		hl_batch_count * 8 + hl_batch_len + hl_cancel_count * 8 +
 		(hl_done_pending ? hl_result_len : 0) <= hl_batch_cap;
 }
 
@@ -1091,16 +1118,20 @@ static int hl_async_flush(void)
 	__u64 id;
 	int woke = 0;
 	struct hl_async_wait *wait;
+	struct uk_thread *current = uk_thread_current();
+	__u64 previous = hl_thread_execution(current);
 
 	if (!hl_batch_count && !hl_cancel_count)
 		return 0;
 	hl_async_pack_batch();
 	p.vec.ptr = hl_batch_buf;
 	p.vec.len = hl_batch_len + hl_cancel_count * 8;
+	hl_thread_set_execution(current, hl_batch_execution);
 	if (hl_hcall_vecbytes("AsyncHostCallBatch", &p, 1,
 			     ids, sizeof(ids), &len) < 0 ||
 	    len != hl_batch_count * 12)
 		UK_CRASH("async submission batch failed\n");
+	hl_thread_set_execution(current, previous);
 	for (i = 0; i < hl_batch_count; i++) {
 		id = hl_async_u64(ids + i * 12);
 		wait = hl_batch_waiters[i];
@@ -1129,6 +1160,10 @@ static int hl_async_flush(void)
 
 static void hl_async_return_yield(__u64 ns)
 {
+	struct hl_execution_event records[HL_EXEC_EVENT_COUNT];
+	unsigned int count = hyperlight_execution_enabled ?
+		hl_command_events(records) : 0;
+	__u64 events_len = count * sizeof(*records);
 	__u64 result_len = hl_done_pending ? hl_result_len : 0;
 	__u64 batch_len, pos;
 	unsigned int i;
@@ -1139,7 +1174,7 @@ static void hl_async_return_yield(__u64 ns)
 	/* Preserve the full application-result limit even when it leaves no
 	 * room for the report header. This rare boundary uses the control call.
 	 */
-	if (result_len > hl_batch_cap - 32) {
+	if (result_len > hl_batch_cap - 44 - events_len) {
 		hl_emit_done(status, hl_result_buf, result_len);
 		flags = status = 0;
 		result_len = 0;
@@ -1148,7 +1183,7 @@ static void hl_async_return_yield(__u64 ns)
 		hl_async_flush();
 	batch_len = hl_batch_count || hl_cancel_count ?
 		    hl_batch_len + hl_cancel_count * 8 : 0;
-	hl_async_put_u32(hl_halt_report, 1);
+	hl_async_put_u32(hl_halt_report, 2);
 	hl_async_put_u32(hl_halt_report + 4, ns);
 	hl_async_put_u32(hl_halt_report + 8, ns >> 32);
 	hl_async_put_u32(hl_halt_report + 12, flags);
@@ -1156,7 +1191,11 @@ static void hl_async_return_yield(__u64 ns)
 	hl_async_put_u32(hl_halt_report + 20, result_len);
 	hl_async_put_u32(hl_halt_report + 24, batch_len);
 	hl_async_put_u32(hl_halt_report + 28, hl_batch_count);
-	pos = 32;
+	hl_async_put_u32(hl_halt_report + 32, batch_len ? hl_batch_execution : 0);
+	hl_async_put_u32(hl_halt_report + 36,
+			 batch_len ? hl_batch_execution >> 32 : 0);
+	hl_async_put_u32(hl_halt_report + 40, events_len);
+	pos = 44;
 	if (result_len) {
 		memcpy(hl_halt_report + pos, hl_result_buf, result_len);
 		pos += result_len;
@@ -1177,7 +1216,8 @@ static void hl_async_return_yield(__u64 ns)
 		hl_async_put_u32(hl_halt_report + pos + 4, wait->id >> 32);
 		pos += 8;
 	}
-	hl_halt_len = pos;
+	memcpy(hl_halt_report + pos, records, events_len);
+	hl_halt_len = pos + events_len;
 	hl_batch_count = hl_cancel_count = 0;
 	hl_batch_len = 12;
 }
@@ -1219,6 +1259,7 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u8 *record;
 
 	hl_hcall_prepare(params, nparams, out, cap);
+	hl_async_select_execution();
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
 	if (hl_batch_count == HL_ASYNC_BATCH_COUNT ||
@@ -1247,6 +1288,7 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 		return ENOMEM;
 	*wait = (struct hl_async_wait) {
 		.next = hl_async_waiters, .thread = uk_thread_current(),
+		.execution = hl_thread_execution(uk_thread_current()),
 		.out = strip_tag == 2 ? (__u8 *)(wait + 1) : out,
 		.destination = strip_tag == 2 ? out : NULL,
 		.cap = cap, .queued_len = bytes + 8,
@@ -1370,7 +1412,7 @@ decode:
 static void hl_async_finish(struct hl_async_wait *wait, const __u8 *reply,
 			    __u64 len)
 {
-	if (wait->strip_tag) {
+	if (wait->strip_tag && !wait->error) {
 		if (!len || reply[0] != 0) {
 			wait->error = EPROTO;
 			len = 0;
@@ -1398,7 +1440,8 @@ static void hl_async_restore_execution(__u64 id)
 {
 	struct hl_async_wait *wait, *next;
 
-	hl_cancel_count = 0;
+	if (hl_batch_execution == id)
+		hl_cancel_count = 0;
 	for (wait = hl_async_waiters; wait; wait = next) {
 		next = wait->next;
 		if (wait->execution != id)
@@ -1441,8 +1484,12 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 			if (w->id == id && (!hyperlight_execution_enabled ||
 			    w->execution == hyperlight_execution_active))
 				break;
-		if (!w || w->done)
+		if (!w || w->done) {
+			uk_pr_err("async completion %llu has no live waiter in execution %llu\n",
+				  (unsigned long long)id,
+				  (unsigned long long)hyperlight_execution_active);
 			return -1;
+		}
 		for (j = 0; j < i; j++)
 			if (waiters[j] == w)
 				return -1;
@@ -1821,7 +1868,10 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 {
 #if CONFIG_LIBDEVFS
 	struct hl_async_wait *wait;
+	struct uk_thread *current = uk_thread_current();
+	__u64 previous = hl_thread_execution(current);
 
+	hl_thread_set_execution(current, hl_thread_execution(thread));
 	for (wait = hl_async_waiters; wait; wait = wait->next) {
 		if (wait->thread != thread || wait->done)
 			continue;
@@ -1834,6 +1884,7 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 		wait->done = 1;
 		uk_thread_wake(thread);
 	}
+	hl_thread_set_execution(current, previous);
 #else
 	(void)thread;
 #endif
@@ -1847,6 +1898,16 @@ static int hl_io_try_batch(const char *name, const struct hl_param *params,
 			   int socket)
 {
 #if CONFIG_LIBDEVFS
+#if CONFIG_HYPERLIGHT_COMMAND
+	/* Launch setup and teardown complete without driving host futures. */
+	if (hl_command_loading() || hl_execution_stopping())
+		return EAGAIN;
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	/* A parked exec can retain vnode locks needed by another command. */
+	if (hyperlight_execution_enabled && uk_process_mmap_exec_active())
+		return EAGAIN;
+#endif
+#endif
 	if (hl_pump_active &&
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
