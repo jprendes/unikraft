@@ -35,6 +35,7 @@ waitpid
 waitid
 uk_sys_getpid
 uk_process_mmap_owner
+uk_process_mmap_exec_active
 getpid
 uk_sys_getppid
 getppid
@@ -61,3 +62,4 @@ tgkill
 signalfd
 uk_posix_process_create_pthread
 uk_posix_process_run
+uk_process_kill_matching

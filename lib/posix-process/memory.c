@@ -33,6 +33,17 @@ static void owner_put(struct process_mmap_owner *owner)
 	uk_free(uk_alloc_get_default(), owner);
 }
 
+int uk_process_mmap_exec_active(void)
+{
+	struct uk_thread *current = uk_thread_current();
+	struct posix_thread *thread;
+
+	if (!current || !current->uktlsp)
+		return 0;
+	thread = uk_thread_uktls_var(current, pthread_self);
+	return thread && thread->mmap_exec_owner;
+}
+
 /* The ELF loader maps the new image before exec commits, under an owner
  * of the exec'ing thread's own: the process's other threads go on mapping
  * into the old image until they are terminated.

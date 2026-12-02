@@ -181,6 +181,10 @@ struct posix_process_execve_event_data {
 	pid_t tid;
 };
 
+/* POSIX_PROCESS_EXECVE_COMMITTED_EVENT uses the same data after a successful
+ * execve has committed its image. Handlers must not fail or block.
+ */
+
 /**
  * POSIX_PROCESS_EXECVE_EVENT handler function
  *
@@ -254,6 +258,8 @@ typedef void (*posix_process_ptexit_handler_fn)(void *event_data);
  */
 struct posix_process_ppexit_event_data {
 	pid_t pid;
+	int status; /* Linux wait status */
+	bool autoreap; /* Consume status; reap unless creation is rolling back. */
 };
 
 /**

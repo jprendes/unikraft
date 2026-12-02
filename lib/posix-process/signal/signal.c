@@ -411,6 +411,29 @@ static int pprocess_signal_process_one(struct posix_process *pproc,
 	return rc;
 }
 
+int uk_process_kill_matching(bool (*match)(const struct uk_thread *, void *),
+			     void *arg, pid_t exclude)
+{
+	struct posix_process *process;
+	struct posix_thread *thread, *next;
+
+	if (!match || exclude <= 0)
+		return -EINVAL;
+	uk_pprocess_foreach(process) {
+		if (process->pid == exclude ||
+		    process->pid == UK_PID_INIT ||
+		    process->state != POSIX_PROCESS_RUNNING)
+			continue;
+		uk_pprocess_foreach_pthread(process, thread, next) {
+			if (thread->thread && match(thread->thread, arg)) {
+				pprocess_signal_end(process, SIGKILL);
+				break;
+			}
+		}
+	}
+	return 0;
+}
+
 int pprocess_signal_notify_parent(struct posix_process *parent, int signum)
 {
 	struct posix_thread *thread, *threadn;

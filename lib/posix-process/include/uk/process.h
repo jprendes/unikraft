@@ -74,6 +74,8 @@ pid_t uk_sys_getpid(void);
  * uk_vma_map_owned(): NULL outside a process, for the kernel's mappings.
  */
 const void *uk_process_mmap_owner(void);
+/* Whether the calling thread is preparing an uncommitted executable image. */
+int uk_process_mmap_exec_active(void);
 #endif
 
 /* pause() and rt_sigsuspend(), for another library's system call to wait
@@ -88,14 +90,21 @@ const void *uk_process_mmap_owner(void);
 int uk_sys_pause(void);
 int uk_sys_rt_sigsuspend(const void *sigmask, size_t sigsetsize);
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+/* End running processes with a thread selected by @match, except @exclude
+ * and init. The predicate must not block or mutate process state.
+ * May run from a process-exit hook without a POSIX caller.
+ */
+int uk_process_kill_matching(bool (*match)(const struct uk_thread *, void *),
+			     void *arg, pid_t exclude);
+#endif
+
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
 
 /* Creates a pthread and attaches it to the current process
  *
- * DO NOT USE. This is only necessary when loading an ELF via initrd,
- * where we want to POSIXise the kernel thread, as initrd does not
- * support paths and therefore we cannot execve(). For more details
- * see the implementation of app-elfloader.
+ * Kernel-internal: used by the ELF initrd loader and kernel services that
+ * need POSIX state. The supplied thread must have Unikraft TLS.
  */
 int uk_posix_process_create_pthread(struct uk_thread *thread);
 
@@ -116,8 +125,8 @@ typedef __noreturn void (*uk_posix_process_mainlike_func)(void *argc,
 /**
  * Spawn a process that jumps into function.
  *
- * DO NOT USE. This is only necessary when we create a new process
- * for main() in multiprocess.
+ * Kernel-internal: used for main() and kernel-owned executable launching.
+ * The function must terminate the child or execve(), rather than return.
  *
  * @param fn      Function to jump to.
  * @param argc    Arg count
