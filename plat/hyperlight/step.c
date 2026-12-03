@@ -1852,7 +1852,7 @@ static int hlcall_register(struct uk_init_ctx *ictx __unused)
 	int rc;
 
 	rc = device_create(&hlcall_driver, "hlcall",
-			   D_CHR | D_IOCTL_UNLOCKED | D_READ_UNLOCKED, NULL);
+			   D_CHR | D_IOCTL_UNLOCKED, NULL);
 	if (unlikely(rc)) {
 		uk_pr_err("hyperlight: failed to register /dev/hlcall: %d\n",
 			  rc);
