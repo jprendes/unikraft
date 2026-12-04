@@ -49,6 +49,7 @@
 #include <hyperlight/outb.h>
 #include <hyperlight/setup.h>
 #include <hyperlight/step.h>
+#include <hyperlight/time.h>
 #include <hyperlight/transport.h>
 
 /* Correlation ID of the guest function call in flight, 0 if none. */
@@ -343,6 +344,14 @@ hyperlight_dispatch_inner(void)
 	 * thousands of times a second.
 	 */
 #if CONFIG_HYPERLIGHT_STEP
+#if defined(__aarch64__)
+	/* The entry after a restore re-anchored the monotonic clock.  Only
+	 * `resume` follows a restore, and keeps it; any other call follows
+	 * a snapshot this sandbox took and carried on from, and gets its
+	 * clock back.
+	 */
+	hyperlight_time_continue(hl_pc_name_is(&call, "resume"));
+#endif /* __aarch64__ */
 	if (hl_pc_name_is(&call, "CommandCheckpoint")) {
 #if CONFIG_LIBDEVFS && CONFIG_LIBPOSIX_FDTAB
 		if (hyperlight_step_checkpoint(&call))
